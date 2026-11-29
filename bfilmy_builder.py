@@ -31,6 +31,16 @@ Output metric format (positional arrays, no repeated keys):
   Timewise metric — 7 values:
       [sh, ff, hf, t, g, o, atp]
 
+Venue data (top-5 lifetime per variant):
+  * Parsed from daily detailed files (source has a `venue` field).
+  * Stored as dim='th' in `metrics`.
+  * After 30 days, rows roll into `venue_monthly` (compaction) so the
+    hot table stays small.
+  * build_movie() emits `th` (name → id) and per-variant `tt`
+    (top-5 [venue_id, city_id, state_id, gross, tickets, shows]).
+  * Cannot be derived from existing JSON — venues are not in the
+    compact schema today, which is why they are persisted.
+
 Run:
     python3 bfilmy_builder.py
     python3 bfilmy_builder.py --fresh
@@ -499,6 +509,9 @@ def compact_timewise(g, t, sh, ff, hf, se) -> list:
     return [round(g, 2), int(t), int(sh), int(ff), int(hf), int(se)]
 
 
+# ============ END PART 1 ============
+
+
 # ============================================================
 # DB
 # ============================================================
@@ -549,8 +562,73 @@ def open_database(path: Path) -> sqlite3.Connection:
 
         CREATE INDEX IF NOT EXISTS idx_metrics_lookup
             ON metrics (movie, format, language, mode, dim, entity, date);
+
+        CREATE TABLE IF NOT EXISTS venue_monthly (
+            movie TEXT NOT NULL,
+            format TEXT NOT NULL,
+            language TEXT NOT NULL,
+            entity TEXT NOT NULL,
+            month TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT '',
+            gross REAL NOT NULL DEFAULT 0,
+            tickets INTEGER NOT NULL DEFAULT 0,
+            shows INTEGER NOT NULL DEFAULT 0,
+            ff INTEGER NOT NULL DEFAULT 0,
+            hf INTEGER NOT NULL DEFAULT 0,
+            seats INTEGER NOT NULL DEFAULT 0,
+            zero_gross INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (movie, format, language, entity, month)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_venue_monthly_movie
+            ON venue_monthly (movie);
     """)
     return conn
+
+
+def compact_venue_data(conn: sqlite3.Connection, today: dt.date) -> int:
+    """Roll venue rows older than 30 days into venue_monthly.
+
+    metrics.dim='th' grows fast (~venues × days × variants). After 30 days
+    the per-day granularity is no longer used anywhere, so we aggregate to
+    monthly and delete the raw rows. Re-fetch of an old month clears both
+    sides cleanly via --refetch-month, so there is no drift.
+    """
+    threshold = (today - dt.timedelta(days=30)).isoformat()
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        cur = conn.execute("""
+            INSERT INTO venue_monthly
+                (movie, format, language, entity, month, state,
+                 gross, tickets, shows, ff, hf, seats, zero_gross)
+            SELECT movie, format, language, entity, substr(date,1,7), MAX(state),
+                   SUM(gross), SUM(tickets), SUM(shows),
+                   SUM(ff), SUM(hf), SUM(seats), SUM(zero_gross)
+            FROM metrics
+            WHERE dim='th' AND mode='daily' AND date < ?
+            GROUP BY movie, format, language, entity, substr(date,1,7)
+            ON CONFLICT (movie, format, language, entity, month) DO UPDATE SET
+                gross      = venue_monthly.gross      + excluded.gross,
+                tickets    = venue_monthly.tickets    + excluded.tickets,
+                shows      = venue_monthly.shows      + excluded.shows,
+                ff         = venue_monthly.ff         + excluded.ff,
+                hf         = venue_monthly.hf         + excluded.hf,
+                seats      = venue_monthly.seats      + excluded.seats,
+                zero_gross = venue_monthly.zero_gross + excluded.zero_gross
+        """, (threshold,))
+        aggregated = cur.rowcount
+
+        conn.execute(
+            "DELETE FROM metrics WHERE dim='th' AND mode='daily' AND date < ?",
+            (threshold,),
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute("ROLLBACK")
+        raise
+    return aggregated
 
 
 UPSERT_SQL = """
@@ -625,6 +703,9 @@ def add_metric(t, g, ti, sh, ff, hf, se, z) -> None:
     t[4] += hf; t[5] += se; t[6] += z
 
 
+# ============ END PART 2 ============
+
+
 # ============================================================
 # SOURCE PARSERS
 # ============================================================
@@ -670,6 +751,26 @@ def _split_city_entity(entity: str, state: str = "") -> tuple[str, str]:
     return entity, state
 
 
+def _venue_entity(venue: str, city: str, state: str) -> str | None:
+    """Venue identity: venue||city||state (city names repeat across states)."""
+    if not venue:
+        return None
+    if city and state:
+        return f"{venue}||{city}||{state}"
+    if city:
+        return f"{venue}||{city}"
+    return venue
+
+
+def _split_venue_entity(entity: str) -> tuple[str, str, str]:
+    parts = entity.split("||", 2)
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    if len(parts) == 2:
+        return parts[0], parts[1], ""
+    return parts[0], "", ""
+
+
 def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
     """
     Parse finaldetailed.json exactly at show/session level.
@@ -678,6 +779,7 @@ def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
       - movie/format/language daily metric
       - city+state metric
       - chain metric
+      - venue metric   (new — feeds top-5 lifetime venues)
       - M/A/E/N timewise metric
 
     No venue/audi/session_id/available/etc. are retained because the
@@ -706,6 +808,7 @@ def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
                 "daily": metric_zero(),
                 "cities": {},
                 "chains": {},
+                "venues": {},
                 "times": {slot: metric_zero() for slot in "MAEN"},
             }
             buckets[key] = bucket
@@ -743,6 +846,19 @@ def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
                 gross, tickets, 1, ff, hf, seats, zero_gross
             )
 
+        venue = str(row.get("venue") or "").strip()
+        if venue:
+            v_entity = _venue_entity(venue, city, state)
+            if v_entity:
+                venue_rec = bucket["venues"].get(v_entity)
+                if venue_rec is None:
+                    venue_rec = {"state": state, "metric": metric_zero()}
+                    bucket["venues"][v_entity] = venue_rec
+                add_metric(
+                    venue_rec["metric"],
+                    gross, tickets, 1, ff, hf, seats, zero_gross,
+                )
+
         slot = get_time_slot(row.get("time"))
         if slot:
             add_metric(
@@ -771,6 +887,12 @@ def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
             rows.append((
                 "__MODE__", "ch", date_str, movie, fmt, lang,
                 chain, "", *values
+            ))
+
+        for venue_entity, venue_rec in bucket["venues"].items():
+            rows.append((
+                "__MODE__", "th", date_str, movie, fmt, lang,
+                venue_entity, venue_rec["state"], *venue_rec["metric"]
             ))
 
         for slot in "MAEN":
@@ -872,14 +994,21 @@ def parse_sync(path: str, date: dt.date, mode: str) -> tuple[list, list]:
       * 2025 and earlier daily -> finalsummary
       * January 2026 daily      -> finalsummary
       * everything else         -> finaldetailed
+
+    Venue rows are daily-only (advance bookings duplicate once the date
+    arrives, so we drop dim='th' from advance mode to avoid double-counting).
     """
     if mode == "daily" and date <= dt.date(2026, 1, 31):
         return parse_summary_sync(path, date, mode=mode)
 
     rows, variants = parse_detailed_sync(path, date)
     patch_mode(rows, mode)
+    if mode == "advance":
+        rows = [r for r in rows if r[1] != "th"]
     return rows, variants
 
+
+# ============ END PART 3 ============
 
 # ============================================================
 # ASYNC DOWNLOAD
@@ -935,6 +1064,7 @@ class Stats:
 
 # Special queue control item: flush all pending DB writes immediately.
 DB_FLUSH = object()
+
 
 # ============================================================
 # DB WRITER TASK
@@ -1007,7 +1137,6 @@ async def db_writer_task(
 
         if len(pending) >= flush_every or pending_rows >= flush_max_rows:
             await flush_db()
-
 
 
 # ============================================================
@@ -1288,6 +1417,10 @@ async def run_fetch_phase(
     return stats
 
 
+# ============ END PART 4 ============
+
+
+
 # ============================================================
 # JSON WRITER — positional array metrics
 # ============================================================
@@ -1333,6 +1466,32 @@ def _rows_for_movie(conn: sqlite3.Connection, movie: str) -> tuple[list[tuple], 
     return rows, variant_list
 
 
+def _venue_totals(
+    conn: sqlite3.Connection, movie: str, fmt: str, lang: str
+) -> list[tuple]:
+    """Top-5 lifetime venues for a single variant.
+
+    UNION of hot (metrics, last 30 days) and cold (venue_monthly, older)
+    so compaction never loses accuracy for the all-time ranking.
+    """
+    return conn.execute("""
+        SELECT entity, MAX(state), SUM(gross), SUM(tickets), SUM(shows)
+        FROM (
+            SELECT entity, state, gross, tickets, shows
+            FROM metrics
+            WHERE movie=? AND format=? AND language=?
+              AND dim='th' AND mode='daily'
+            UNION ALL
+            SELECT entity, state, gross, tickets, shows
+            FROM venue_monthly
+            WHERE movie=? AND format=? AND language=?
+        )
+        GROUP BY entity
+        ORDER BY SUM(gross) DESC
+        LIMIT 5
+    """, (movie, fmt, lang, movie, fmt, lang)).fetchall()
+
+
 def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
     """Build an ultra-compact movie JSON using shared IDs and date indexes.
 
@@ -1342,6 +1501,7 @@ def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
       ci city-name -> integer ID
       st state-name -> integer ID
       ch chain-name -> integer ID
+      th venue-name -> integer ID          (NEW — top-5 lifetime only)
       v  variants
 
     Variant fields:
@@ -1352,11 +1512,12 @@ def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
       q advance chain rows
       t daily timewise: date -> [M,A,E,N] metrics
       u advance timewise: date -> [M,A,E,N] metrics
+      tt top-5 lifetime venues: [[venue_id,city_id,state_id,g,t,sh], ...]  (NEW)
 
     Metric = [gross,tickets,shows,ff,hf,seats,zero_gross].
-    Occupancy and ATP are intentionally not persisted; both are derivable.
-    Daily/state totals are intentionally not persisted; daily = sum cities,
-    state = group cities by state_id.
+    Occupancy, ATP, top cities/chains/days, weekly/milestone summaries
+    are intentionally NOT persisted — all of them are derivable from
+    the arrays above.
     """
     raw_rows, variants = _rows_for_movie(conn, movie)
     if not variants or not raw_rows:
@@ -1374,6 +1535,7 @@ def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
     cities: dict[str, int] = {}
     states: dict[str, int] = {}
     chains: dict[str, int] = {}
+    venues: dict[str, int] = {}
 
     def assign_id(mapping: dict[str, int], name: str) -> int:
         x = mapping.get(name)
@@ -1437,6 +1599,33 @@ def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
                 bucket.setdefault(di, {})[slot_id[entity]] = metric
 
         # dim == d deliberately ignored: daily totals are derived from cities.
+        # dim == th handled in the venue pre-pass below.
+
+    # ---------- Venue pre-pass: top-5 lifetime per variant ----------
+    # Runs before variants are rendered so the ci/st dictionaries include
+    # every venue's city/state even if the city block never appears in b/a.
+    variant_venues: dict[tuple[str, str], list[list]] = {}
+    for _, fmt, lang in variants:
+        key = (fmt, lang)
+        if key in variant_venues:
+            continue
+        rows_v = _venue_totals(conn, movie, fmt, lang)
+        prepared: list[list] = []
+        for entity, v_state, g, t, sh in rows_v:
+            if not entity:
+                continue
+            th_id = venues.get(entity)
+            if th_id is None:
+                th_id = len(venues) + 1
+                venues[entity] = th_id
+            _venue, city, state2 = _split_venue_entity(entity)
+            ci_id = assign_id(cities, city) if city else 0
+            st_id = assign_id(states, state2) if state2 else 0
+            prepared.append(
+                [th_id, ci_id, st_id, round(g, 2), int(t), int(sh)]
+            )
+        if prepared:
+            variant_venues[key] = prepared
 
     def render_city(bucket: dict[int, dict[tuple[int, int], list]]) -> list:
         out = [[] for _ in all_dates]
@@ -1488,6 +1677,9 @@ def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
             v["t"] = render_time(data["t"])
         if data["u"]:
             v["u"] = render_time(data["u"])
+        v_venues = variant_venues.get(key)
+        if v_venues:
+            v["tt"] = v_venues
         versions.append(v)
 
     payload: dict[str, Any] = {
@@ -1501,6 +1693,8 @@ def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
         payload["st"] = {name: i for name, i in sorted(states.items(), key=lambda x: x[1])}
     if chains:
         payload["ch"] = {name: i for name, i in sorted(chains.items(), key=lambda x: x[1])}
+    if venues:
+        payload["th"] = {name: i for name, i in sorted(venues.items(), key=lambda x: x[1])}
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out = OUTPUT_DIR / f"{slug}.json"
@@ -1515,6 +1709,9 @@ def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
         with contextlib.suppress(OSError):
             tmp.unlink()
     return out
+
+
+# ============ END PART 5 ============
 
 def generate_jobs(state: State, today: dt.date, force_full: bool):
     """
@@ -1730,6 +1927,12 @@ async def amain(args: argparse.Namespace) -> None:
             cur = conn0.execute("DELETE FROM metrics WHERE date LIKE ?",
                                 (f"{year:04d}-{month:02d}-%",))
             log.warning("--refetch-month: removed %d metric rows", cur.rowcount)
+            cur2 = conn0.execute(
+                "DELETE FROM venue_monthly WHERE month = ?",
+                (f"{year:04d}-{month:02d}",),
+            )
+            log.warning("--refetch-month: removed %d venue_monthly rows",
+                        cur2.rowcount)
         finally:
             conn0.commit()
             conn0.close()
@@ -1910,6 +2113,19 @@ async def amain(args: argparse.Namespace) -> None:
         else:
             log.info("--rebuild: skipping fetch phase")
 
+        # ---- Venue compaction (safe on every run) ----
+        try:
+            with db_lock:
+                n_rolled = compact_venue_data(conn, today)
+            if n_rolled:
+                log.info(
+                    "Venue compaction: rolled %d rows into venue_monthly",
+                    n_rolled,
+                )
+        except Exception as e:
+            log.warning("Venue compaction failed (non-fatal): %s: %s",
+                        type(e).__name__, e)
+
         with db_lock:
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
@@ -2078,3 +2294,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+# ============ END PART 6 ============
