@@ -41,6 +41,16 @@ Venue data (top-5 lifetime per variant):
   * Cannot be derived from existing JSON — venues are not in the
     compact schema today, which is why they are persisted.
 
+Movie identity:
+  * Movies are keyed by SLUG (slugify of the canonical name).
+  * Multiple raw spellings that slug to the same value
+    (e.g. "Maatrubhumi: May War Rest In Peace" vs
+     "Maatrubhumi - May War Rest In Peace" vs
+     "MaatruBhumi: May War Rest in Peace") merge into one row
+     and one output JSON.
+  * The display name is stored once in `movie_names` (first-seen wins),
+    optionally pinned via MOVIE_DISPLAY_OVERRIDES.
+
 Run:
     python3 bfilmy_builder.py
     python3 bfilmy_builder.py --fresh
@@ -450,6 +460,28 @@ def slugify(text: str) -> str:
     return text.strip("-")
 
 
+# Optional manual canonical display names. Key = slug, value = display name.
+# Use this when you want a *specific* spelling to win regardless of which
+# variant appeared first in the source. First-seen wins if not listed here.
+MOVIE_DISPLAY_OVERRIDES: dict[str, str] = {
+    # "nagabandham-the-secret-treasure": "Nagabandham - The Secret Treasure",
+    # "toxic-a-fairy-tale-for-grown-ups": "Toxic: A Fairy Tale for Grown-ups",
+    # "mayan-beyond-the-shadows": "Mayan - Beyond The Shadows",
+    # "maatrubhumi-may-war-rest-in-peace": "Maatrubhumi: May War Rest In Peace",
+}
+
+
+def resolve_movie_slug(raw_name: str) -> tuple[str, str]:
+    """Return (slug, display_name) for a raw movie name.
+
+    The slug is the DB/file identity. The display name is what the JSON
+    `m` field will show, resolved at build time via MOVIE_DISPLAY_OVERRIDES
+    or the first-seen name in `movie_names`.
+    """
+    display = str(raw_name).strip()
+    return slugify(display), display
+
+
 _BRACKET_RE = re.compile(r"\[([^\]]+)\]\s*$")
 
 
@@ -539,6 +571,11 @@ def open_database(path: Path) -> sqlite3.Connection:
             format TEXT NOT NULL,
             language TEXT NOT NULL,
             PRIMARY KEY (movie, format, language)
+        );
+
+        CREATE TABLE IF NOT EXISTS movie_names (
+            slug TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS metrics (
@@ -655,17 +692,27 @@ def _write_batch_sync(conn, lock, items):
         try:
             seen: set = set()
             uniq_variants: list[tuple] = []
+            display_names: dict[str, str] = {}
             for _, _, _, variants in items:
-                for v in variants:
-                    if v not in seen:
-                        seen.add(v)
-                        uniq_variants.append(v)
+                for slug, display_name, fmt, lang in variants:
+                    key = (slug, fmt, lang)
+                    if key not in seen:
+                        seen.add(key)
+                        uniq_variants.append(key)
+                    display_names.setdefault(slug, display_name)
 
             if uniq_variants:
                 conn.executemany(
                     "INSERT OR IGNORE INTO variants (movie, format, language) "
                     "VALUES (?, ?, ?)",
                     uniq_variants,
+                )
+
+            if display_names:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO movie_names (slug, display_name) "
+                    "VALUES (?, ?)",
+                    list(display_names.items()),
                 )
 
             delete_pairs = [(m, d.isoformat()) for d, m, _, _ in items]
@@ -782,11 +829,14 @@ def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
       - venue metric   (new — feeds top-5 lifetime venues)
       - M/A/E/N timewise metric
 
-    No venue/audi/session_id/available/etc. are retained because the
-    target compact movie JSON does not consume those fields.
+    Rows are keyed by movie SLUG (not raw name), so different spellings
+    that slugify to the same value merge into one movie.
+
+    Returns rows and 4-tuple variants (slug, display_name, format, language).
     """
     date_str = date.isoformat()
     buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+    display_names: dict[str, str] = {}
 
     for row in _iter_detailed(path):
         if not isinstance(row, dict):
@@ -796,12 +846,15 @@ def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
         if not raw_movie:
             continue
 
-        movie, fmt, lang = parse_movie_variant(str(raw_movie))
+        raw_name, fmt, lang = parse_movie_variant(str(raw_movie))
+        slug, display_name = resolve_movie_slug(raw_name)
         # Match FinalDetailed client: invalid movie variant strings are ignored.
-        if not movie or not fmt or not lang:
+        if not slug or not fmt or not lang:
             continue
 
-        key = (movie, fmt, lang)
+        display_names.setdefault(slug, display_name)
+
+        key = (slug, fmt, lang)
         bucket = buckets.get(key)
         if bucket is None:
             bucket = {
@@ -867,31 +920,31 @@ def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
             )
 
     rows: list[tuple] = []
-    variants: list[tuple[str, str, str]] = []
+    variants: list[tuple[str, str, str, str]] = []  # (slug, display_name, fmt, lang)
 
-    for (movie, fmt, lang), bucket in buckets.items():
-        variants.append((movie, fmt, lang))
+    for (slug, fmt, lang), bucket in buckets.items():
+        variants.append((slug, display_names[slug], fmt, lang))
 
         rows.append((
-            "__MODE__", "d", date_str, movie, fmt, lang, "", "",
+            "__MODE__", "d", date_str, slug, fmt, lang, "", "",
             *bucket["daily"]
         ))
 
         for city_entity, city_rec in bucket["cities"].items():
             rows.append((
-                "__MODE__", "c", date_str, movie, fmt, lang,
+                "__MODE__", "c", date_str, slug, fmt, lang,
                 city_entity, city_rec["state"], *city_rec["metric"]
             ))
 
         for chain, values in bucket["chains"].items():
             rows.append((
-                "__MODE__", "ch", date_str, movie, fmt, lang,
+                "__MODE__", "ch", date_str, slug, fmt, lang,
                 chain, "", *values
             ))
 
         for venue_entity, venue_rec in bucket["venues"].items():
             rows.append((
-                "__MODE__", "th", date_str, movie, fmt, lang,
+                "__MODE__", "th", date_str, slug, fmt, lang,
                 venue_entity, venue_rec["state"], *venue_rec["metric"]
             ))
 
@@ -899,7 +952,7 @@ def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
             values = bucket["times"][slot]
             if values[2]:  # shows
                 rows.append((
-                    "__MODE__", "tm", date_str, movie, fmt, lang,
+                    "__MODE__", "tm", date_str, slug, fmt, lang,
                     slot, "", *values
                 ))
 
@@ -915,23 +968,34 @@ def parse_summary_sync(path: str, date: dt.date, mode: str = "daily") -> tuple[l
 
     The source already contains FF/HF/shows/seats totals, so those are trusted
     instead of being reconstructed from city rows.
+
+    Rows are keyed by movie SLUG. Returns 4-tuple variants
+    (slug, display_name, format, language).
     """
     date_str = date.isoformat()
     rows: list[tuple] = []
-    variants: list[tuple[str, str, str]] = []
+    variants: list[tuple[str, str, str, str]] = []
+    seen_variants: set[tuple[str, str, str]] = set()
+    display_names: dict[str, str] = {}
 
     for raw_movie, data in _iter_summary(path):
         if not isinstance(data, dict):
             continue
 
-        movie, fmt, lang = parse_movie_variant(str(raw_movie))
-        if not movie:
+        raw_name, fmt, lang = parse_movie_variant(str(raw_movie))
+        slug, display_name = resolve_movie_slug(raw_name)
+        if not slug:
             continue
 
-        variants.append((movie, fmt, lang))
+        display_names.setdefault(slug, display_name)
+
+        vkey = (slug, fmt, lang)
+        if vkey not in seen_variants:
+            seen_variants.add(vkey)
+            variants.append((slug, display_names[slug], fmt, lang))
 
         rows.append((
-            mode, "d", date_str, movie, fmt, lang, "", "",
+            mode, "d", date_str, slug, fmt, lang, "", "",
             to_float(data.get("gross")),
             to_int(data.get("sold")),
             to_int(data.get("shows")),
@@ -949,7 +1013,7 @@ def parse_summary_sync(path: str, date: dt.date, mode: str = "daily") -> tuple[l
                 continue
             state = str(item.get("state") or "").strip()
             rows.append((
-                mode, "c", date_str, movie, fmt, lang,
+                mode, "c", date_str, slug, fmt, lang,
                 _city_entity(city, state), state,
                 to_float(item.get("gross")),
                 to_int(item.get("sold")),
@@ -967,7 +1031,7 @@ def parse_summary_sync(path: str, date: dt.date, mode: str = "daily") -> tuple[l
             if not chain:
                 continue
             rows.append((
-                mode, "ch", date_str, movie, fmt, lang, chain, "",
+                mode, "ch", date_str, slug, fmt, lang, chain, "",
                 to_float(item.get("gross")),
                 to_int(item.get("sold")),
                 to_int(item.get("shows")),
@@ -1101,8 +1165,8 @@ async def db_writer_task(
 
         affected: set[str] = set()
         for _, _, _, variants in batch:
-            for movie, _, _ in variants:
-                affected.add(movie)
+            for slug, _, _, _ in variants:
+                affected.add(slug)
 
         async with state_lock:
             state.mark_many([(d, m) for d, m, _, _ in batch])
@@ -1441,14 +1505,14 @@ def _write_comma_key(f, key: str, value_text: str, first: bool) -> bool:
     return False
 
 
-def _rows_for_movie(conn: sqlite3.Connection, movie: str) -> tuple[list[tuple], list[tuple[str, str, str]]]:
+def _rows_for_movie(conn: sqlite3.Connection, slug: str) -> tuple[list[tuple], list[tuple[str, str, str]]]:
     """
     One SELECT for the complete movie history. This replaces the previous
     dozens of per-dimension/per-variant SQL queries.
     """
     variants = conn.execute(
         "SELECT format, language FROM variants WHERE movie=? ORDER BY format, language",
-        (movie,),
+        (slug,),
     ).fetchall()
 
     rows = conn.execute(
@@ -1459,15 +1523,15 @@ def _rows_for_movie(conn: sqlite3.Connection, movie: str) -> tuple[list[tuple], 
         WHERE movie=?
         ORDER BY mode, dim, format, language, entity, date
         """,
-        (movie,),
+        (slug,),
     ).fetchall()
 
-    variant_list = [(movie, f, l) for f, l in variants]
+    variant_list = [(slug, f, l) for f, l in variants]
     return rows, variant_list
 
 
 def _venue_totals(
-    conn: sqlite3.Connection, movie: str, fmt: str, lang: str
+    conn: sqlite3.Connection, slug: str, fmt: str, lang: str
 ) -> list[tuple]:
     """Top-5 lifetime venues for a single variant.
 
@@ -1489,14 +1553,29 @@ def _venue_totals(
         GROUP BY entity
         ORDER BY SUM(gross) DESC
         LIMIT 5
-    """, (movie, fmt, lang, movie, fmt, lang)).fetchall()
+    """, (slug, fmt, lang, slug, fmt, lang)).fetchall()
 
 
-def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
+def _resolve_display_name(conn: sqlite3.Connection, slug: str) -> str:
+    """Display name precedence: MOVIE_DISPLAY_OVERRIDES > movie_names > slug."""
+    override = MOVIE_DISPLAY_OVERRIDES.get(slug)
+    if override:
+        return override
+    row = conn.execute(
+        "SELECT display_name FROM movie_names WHERE slug=?", (slug,)
+    ).fetchone()
+    return row[0] if row else slug
+
+
+def build_movie(conn: sqlite3.Connection, slug: str) -> Path | None:
     """Build an ultra-compact movie JSON using shared IDs and date indexes.
 
+    `slug` is the DB identity (already slugified). All raw spellings that
+    share the slug are merged; the `m` field is the display name resolved
+    via MOVIE_DISPLAY_OVERRIDES or the first-seen name in `movie_names`.
+
     Schema:
-      m  movie title
+      m  movie title (display name)
       d  dates as YYYYMMDD integers, stored once; arrays use this index
       ci city-name -> integer ID
       st state-name -> integer ID
@@ -1519,13 +1598,14 @@ def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
     are intentionally NOT persisted — all of them are derivable from
     the arrays above.
     """
-    raw_rows, variants = _rows_for_movie(conn, movie)
+    if not slug:
+        return None
+
+    raw_rows, variants = _rows_for_movie(conn, slug)
     if not variants or not raw_rows:
         return None
 
-    slug = slugify(movie)
-    if not slug:
-        return None
+    display_name = _resolve_display_name(conn, slug)
 
     all_dates_str = sorted({r[2] for r in raw_rows})
     date_id = {d: i for i, d in enumerate(all_dates_str)}
@@ -1609,7 +1689,7 @@ def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
         key = (fmt, lang)
         if key in variant_venues:
             continue
-        rows_v = _venue_totals(conn, movie, fmt, lang)
+        rows_v = _venue_totals(conn, slug, fmt, lang)
         prepared: list[list] = []
         for entity, v_state, g, t, sh in rows_v:
             if not entity:
@@ -1683,7 +1763,7 @@ def build_movie(conn: sqlite3.Connection, movie: str) -> Path | None:
         versions.append(v)
 
     payload: dict[str, Any] = {
-        "m": movie,
+        "m": display_name,
         "d": all_dates,
         "v": versions,
     }
@@ -2018,16 +2098,16 @@ async def amain(args: argparse.Namespace) -> None:
                                     thread_local_live.conn = c
                                 return c
 
-                            def build_live_one(movie_name):
+                            def build_live_one(slug):
                                 try:
                                     out = build_movie(
                                         get_live_read_conn(),
-                                        movie_name,
+                                        slug,
                                     )
-                                    return movie_name, out, None
+                                    return slug, out, None
                                 except Exception as e:
                                     return (
-                                        movie_name,
+                                        slug,
                                         None,
                                         f"{type(e).__name__}: {e}",
                                     )
@@ -2044,18 +2124,18 @@ async def amain(args: argparse.Namespace) -> None:
                                 thread_name_prefix=f"live-json-{checkpoint_no}",
                             ) as pool:
                                 futures = [
-                                    pool.submit(build_live_one, movie)
-                                    for movie in dirty_movies
+                                    pool.submit(build_live_one, slug)
+                                    for slug in dirty_movies
                                 ]
                                 for fut in concurrent.futures.as_completed(futures):
-                                    movie_name, out, err = fut.result()
+                                    slug, out, err = fut.result()
                                     if out is not None:
                                         built_paths.append(out)
                                     else:
-                                        failed.add(movie_name)
+                                        failed.add(slug)
                                         log.warning(
                                             "[live movie error] %s: %s",
-                                            movie_name,
+                                            slug,
                                             err,
                                         )
 
@@ -2166,13 +2246,12 @@ async def amain(args: argparse.Namespace) -> None:
             # movie-slug JSON in the checked-out repository. Build it once.
             # On later runs, the file exists and is skipped unless dirty.
             missing_movies = []
-            for movie_name in all_movies:
-                slug = slugify(movie_name)
+            for slug in all_movies:
                 if not slug:
                     continue
                 out_path = OUTPUT_DIR / f"{slug}.json"
                 if not out_path.exists():
-                    missing_movies.append(movie_name)
+                    missing_movies.append(slug)
 
             to_build = sorted(dirty_movies | set(missing_movies))
 
@@ -2220,28 +2299,28 @@ async def amain(args: argparse.Namespace) -> None:
                 thread_local.conn = c
             return c
 
-        def build_one(movie_name: str) -> tuple[str, bool, str | None]:
+        def build_one(slug: str) -> tuple[str, bool, str | None]:
             try:
-                out = build_movie(get_read_conn(), movie_name)
-                return movie_name, bool(out), None
+                out = build_movie(get_read_conn(), slug)
+                return slug, bool(out), None
             except Exception as e:
-                return movie_name, False, f"{type(e).__name__}: {e}"
+                return slug, False, f"{type(e).__name__}: {e}"
 
         if to_build:
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=build_workers,
                 thread_name_prefix="json",
             ) as pool:
-                futures = [pool.submit(build_one, movie_name) for movie_name in to_build]
+                futures = [pool.submit(build_one, slug) for slug in to_build]
                 for i, fut in enumerate(
                     concurrent.futures.as_completed(futures), 1
                 ):
-                    movie_name, ok, err = fut.result()
+                    slug, ok, err = fut.result()
                     if ok:
                         built += 1
                     else:
-                        failed_builds.add(movie_name)
-                        log.warning("[movie error] %s: %s", movie_name, err)
+                        failed_builds.add(slug)
+                        log.warning("[movie error] %s: %s", slug, err)
 
                     if i % 200 == 0 or i == len(futures):
                         elapsed = time.perf_counter() - tb
