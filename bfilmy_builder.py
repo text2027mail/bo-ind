@@ -42,12 +42,14 @@ Venue data (top-5 lifetime per variant):
     compact schema today, which is why they are persisted.
 
 Movie identity:
-  * Movies are keyed by SLUG (slugify of the canonical name).
+  * Movies are keyed by SLUG (slugify of the canonical name) and always
+    written as `movie-slug.json` (never `Movie Slug.json`).
   * Multiple raw spellings that slug to the same value
     (e.g. "Maatrubhumi: May War Rest In Peace" vs
      "Maatrubhumi - May War Rest In Peace" vs
-     "MaatruBhumi: May War Rest in Peace") merge into one row
-     and one output JSON.
+     "MaatruBhumi: May War Rest in Peace") automatically merge into one
+    movie by summing their metrics (both during parsing and during DB
+    migration of legacy non-slug keys) and emit one output JSON.
   * The display name is stored once in `movie_names` (first-seen wins),
     optionally pinned via MOVIE_DISPLAY_OVERRIDES.
 
@@ -474,12 +476,20 @@ MOVIE_DISPLAY_OVERRIDES: dict[str, str] = {
 def resolve_movie_slug(raw_name: str) -> tuple[str, str]:
     """Return (slug, display_name) for a raw movie name.
 
-    The slug is the DB/file identity. The display name is what the JSON
-    `m` field will show, resolved at build time via MOVIE_DISPLAY_OVERRIDES
-    or the first-seen name in `movie_names`.
+    The slug is the DB/file identity (always lowercase kebab-case `movie-slug`).
+    The display name is what the JSON `m` field will show, resolved at build
+    time via MOVIE_DISPLAY_OVERRIDES or the first-seen name in `movie_names`.
     """
     display = str(raw_name).strip()
     return slugify(display), display
+
+
+def movie_json_path(output_dir: Path, raw_or_slug: str) -> Path | None:
+    """Return the canonical `movie-slug.json` output path, or None if invalid."""
+    slug = slugify(str(raw_or_slug))
+    if not slug:
+        return None
+    return output_dir / f"{slug}.json"
 
 
 _BRACKET_RE = re.compile(r"\[([^\]]+)\]\s*$")
@@ -623,6 +633,304 @@ def open_database(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _chunked(seq: list[str], size: int = 400) -> Iterator[list[str]]:
+    for i in range(0, len(seq), size):
+        yield seq[i : i + size]
+
+
+def migrate_movie_slugs(
+    conn: sqlite3.Connection,
+    state: State | None = None,
+    output_dir: Path | None = None,
+) -> tuple[int, int, set[str], dict[str, list[Path]]]:
+    """Normalize legacy non-slug movie keys in SQLite and merge collisions.
+
+    If an older DB (or state.json) contains raw titles such as
+    "Movie Slug" or two variants like "Maatrubhumi: May War Rest In Peace"
+    and "Maatrubhumi - May War Rest In Peace", this migrates all rows into
+    their canonical slug (`movie-slug`) inside one transaction and SUMs
+    metrics when multiple entries collide on the same slug.
+
+    Returns (migrated_keys, merged_collisions, affected_slugs, legacy_files).
+    """
+    # Collect distinct movie keys across all four tables.
+    raw_keys: set[str] = set()
+    for sql in (
+        "SELECT movie FROM variants GROUP BY movie",
+        "SELECT slug FROM movie_names",
+        "SELECT DISTINCT movie FROM metrics",
+        "SELECT DISTINCT movie FROM venue_monthly",
+    ):
+        for (val,) in conn.execute(sql).fetchall():
+            if val is not None:
+                raw_keys.add(str(val))
+
+    # Group non-slug keys by canonical slug.
+    groups_to_fix: dict[str, list[str]] = defaultdict(list)
+    empty_slug_keys: list[str] = []
+    for key in sorted(raw_keys):
+        canon = slugify(key)
+        if not canon:
+            empty_slug_keys.append(key)
+        elif key != canon:
+            groups_to_fix[canon].append(key)
+
+    # Also normalize state.dirty even if the DB itself is already clean.
+    dirty_changed = False
+    if state is not None and state.dirty:
+        normalized_dirty: set[str] = set()
+        for entry in state.dirty:
+            canon = slugify(str(entry))
+            if canon:
+                normalized_dirty.add(canon)
+            if canon != entry:
+                dirty_changed = True
+        if dirty_changed:
+            state.dirty = normalized_dirty
+
+    migrated_keys = sum(len(v) for v in groups_to_fix.values()) + len(empty_slug_keys)
+    merged_collisions = 0
+    affected_slugs: set[str] = set()
+    legacy_files: dict[str, list[Path]] = defaultdict(list)
+
+    if groups_to_fix or empty_slug_keys:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Remove unusable keys whose slug is completely empty.
+            for chunk in _chunked(empty_slug_keys):
+                ph = ",".join("?" * len(chunk))
+                conn.execute(f"DELETE FROM metrics WHERE movie IN ({ph})", chunk)
+                conn.execute(f"DELETE FROM venue_monthly WHERE movie IN ({ph})", chunk)
+                conn.execute(f"DELETE FROM variants WHERE movie IN ({ph})", chunk)
+                conn.execute(f"DELETE FROM movie_names WHERE slug IN ({ph})", chunk)
+
+            for canon, legacy_list in sorted(groups_to_fix.items()):
+                affected_slugs.add(canon)
+                canon_exists = canon in raw_keys
+                source_keys = sorted(set(legacy_list) | ({canon} if canon_exists else set()))
+                if len(source_keys) > 1:
+                    merged_collisions += 1
+
+                if output_dir is not None:
+                    for old_name in legacy_list:
+                        candidate = output_dir / f"{old_name}.json"
+                        if candidate != (output_dir / f"{canon}.json") and candidate.exists():
+                            legacy_files[canon].append(candidate)
+
+                # 1) Canonical display name in movie_names.
+                override = MOVIE_DISPLAY_OVERRIDES.get(canon)
+                chosen_display: str | None = override if override else None
+                if not chosen_display and canon_exists:
+                    row = conn.execute(
+                        "SELECT display_name FROM movie_names WHERE slug=?",
+                        (canon,),
+                    ).fetchone()
+                    if row and row[0]:
+                        chosen_display = str(row[0]).strip()
+                if not chosen_display:
+                    for chunk in _chunked(legacy_list):
+                        ph = ",".join("?" * len(chunk))
+                        rows_dn = conn.execute(
+                            f"SELECT slug, display_name FROM movie_names "
+                            f"WHERE slug IN ({ph}) ORDER BY slug",
+                            chunk,
+                        ).fetchall()
+                        for _, dn in rows_dn:
+                            if dn and str(dn).strip():
+                                chosen_display = str(dn).strip()
+                                break
+                        if chosen_display:
+                            break
+                if not chosen_display:
+                    chosen_display = legacy_list[0].strip() or canon
+
+                for chunk in _chunked(legacy_list):
+                    ph = ",".join("?" * len(chunk))
+                    conn.execute(f"DELETE FROM movie_names WHERE slug IN ({ph})", chunk)
+                conn.execute(
+                    "INSERT INTO movie_names (slug, display_name) VALUES (?, ?) "
+                    "ON CONFLICT (slug) DO UPDATE SET display_name=excluded.display_name",
+                    (canon, chosen_display),
+                )
+
+                # 2) Deduplicate variants into canonical slug.
+                variant_pairs: set[tuple[str, str]] = set()
+                for chunk in _chunked(source_keys):
+                    ph = ",".join("?" * len(chunk))
+                    for fmt, lang in conn.execute(
+                        f"SELECT format, language FROM variants WHERE movie IN ({ph})",
+                        chunk,
+                    ).fetchall():
+                        variant_pairs.add((fmt, lang))
+                for chunk in _chunked(legacy_list):
+                    ph = ",".join("?" * len(chunk))
+                    conn.execute(f"DELETE FROM variants WHERE movie IN ({ph})", chunk)
+                if variant_pairs:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO variants (movie, format, language) "
+                        "VALUES (?, ?, ?)",
+                        [(canon, f, l) for f, l in sorted(variant_pairs)],
+                    )
+
+                # 3) Merge metrics by summing colliding rows.
+                agg_metrics: dict[tuple, list] = {}
+                for chunk in _chunked(source_keys):
+                    ph = ",".join("?" * len(chunk))
+                    for (
+                        mode, dim, date, fmt, lang, entity, st,
+                        g, t, sh, ff, hf, se, z,
+                    ) in conn.execute(
+                        f"""
+                        SELECT mode, dim, date, format, language, entity, MAX(state),
+                               SUM(gross), SUM(tickets), SUM(shows),
+                               SUM(ff), SUM(hf), SUM(seats), SUM(zero_gross)
+                        FROM metrics
+                        WHERE movie IN ({ph})
+                        GROUP BY mode, dim, date, format, language, entity
+                        """,
+                        chunk,
+                    ).fetchall():
+                        mk = (mode, dim, date, fmt, lang, entity)
+                        acc = agg_metrics.get(mk)
+                        if acc is None:
+                            agg_metrics[mk] = [st or "", g or 0.0, t or 0, sh or 0, ff or 0, hf or 0, se or 0, z or 0]
+                        else:
+                            if not acc[0] and st:
+                                acc[0] = st
+                            acc[1] += g or 0.0
+                            acc[2] += t or 0
+                            acc[3] += sh or 0
+                            acc[4] += ff or 0
+                            acc[5] += hf or 0
+                            acc[6] += se or 0
+                            acc[7] += z or 0
+
+                for chunk in _chunked(source_keys):
+                    ph = ",".join("?" * len(chunk))
+                    conn.execute(f"DELETE FROM metrics WHERE movie IN ({ph})", chunk)
+
+                if agg_metrics:
+                    conn.executemany(
+                        UPSERT_SQL,
+                        [
+                            (
+                                mode, dim, date, canon, fmt, lang, entity,
+                                vals[0], vals[1], int(vals[2]), int(vals[3]),
+                                int(vals[4]), int(vals[5]), int(vals[6]), int(vals[7]),
+                            )
+                            for (mode, dim, date, fmt, lang, entity), vals in agg_metrics.items()
+                        ],
+                    )
+
+                # 4) Merge venue_monthly by summing colliding rows.
+                agg_venues: dict[tuple, list] = {}
+                for chunk in _chunked(source_keys):
+                    ph = ",".join("?" * len(chunk))
+                    for (
+                        fmt, lang, entity, month, st,
+                        g, t, sh, ff, hf, se, z,
+                    ) in conn.execute(
+                        f"""
+                        SELECT format, language, entity, month, MAX(state),
+                               SUM(gross), SUM(tickets), SUM(shows),
+                               SUM(ff), SUM(hf), SUM(seats), SUM(zero_gross)
+                        FROM venue_monthly
+                        WHERE movie IN ({ph})
+                        GROUP BY format, language, entity, month
+                        """,
+                        chunk,
+                    ).fetchall():
+                        vk = (fmt, lang, entity, month)
+                        acc = agg_venues.get(vk)
+                        if acc is None:
+                            agg_venues[vk] = [st or "", g or 0.0, t or 0, sh or 0, ff or 0, hf or 0, se or 0, z or 0]
+                        else:
+                            if not acc[0] and st:
+                                acc[0] = st
+                            acc[1] += g or 0.0
+                            acc[2] += t or 0
+                            acc[3] += sh or 0
+                            acc[4] += ff or 0
+                            acc[5] += hf or 0
+                            acc[6] += se or 0
+                            acc[7] += z or 0
+
+                for chunk in _chunked(source_keys):
+                    ph = ",".join("?" * len(chunk))
+                    conn.execute(f"DELETE FROM venue_monthly WHERE movie IN ({ph})", chunk)
+
+                if agg_venues:
+                    conn.executemany(
+                        """
+                        INSERT INTO venue_monthly
+                            (movie, format, language, entity, month, state,
+                             gross, tickets, shows, ff, hf, seats, zero_gross)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                canon, fmt, lang, entity, month,
+                                vals[0], vals[1], int(vals[2]), int(vals[3]),
+                                int(vals[4]), int(vals[5]), int(vals[6]), int(vals[7]),
+                            )
+                            for (fmt, lang, entity, month), vals in agg_venues.items()
+                        ],
+                    )
+
+            conn.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("ROLLBACK")
+            raise
+
+    if state is not None and (affected_slugs or dirty_changed):
+        if affected_slugs:
+            state.mark_dirty(affected_slugs)
+        state.save()
+
+    return migrated_keys, merged_collisions, affected_slugs, dict(legacy_files)
+
+
+def find_non_slug_json_files(output_dir: Path) -> dict[str, list[Path]]:
+    """Map canonical slug -> any existing non-slug JSON files in output_dir."""
+    found: dict[str, list[Path]] = defaultdict(list)
+    if not output_dir.exists():
+        return {}
+    for p in output_dir.glob("*.json"):
+        stem = p.stem
+        canon = slugify(stem)
+        if canon and stem != canon:
+            found[canon].append(p)
+    return dict(found)
+
+
+def cleanup_legacy_json_files(
+    output_dir: Path,
+    slug: str,
+    legacy_paths: list[Path] | None = None,
+) -> list[Path]:
+    """Delete stale non-slug JSON files once `movie-slug.json` exists."""
+    canon = slugify(slug)
+    if not canon:
+        return []
+    canonical_path = output_dir / f"{canon}.json"
+    if not canonical_path.exists():
+        return []
+
+    removed: list[Path] = []
+    candidates = legacy_paths or []
+    for old_path in candidates:
+        if old_path == canonical_path:
+            continue
+        try:
+            if old_path.exists():
+                old_path.unlink()
+                removed.append(old_path)
+        except OSError as e:
+            log.warning("Could not remove legacy JSON %s: %s", old_path, e)
+    return removed
+
+
 def compact_venue_data(conn: sqlite3.Connection, today: dt.date) -> int:
     """Roll venue rows older than 30 days into venue_monthly.
 
@@ -694,12 +1002,16 @@ def _write_batch_sync(conn, lock, items):
             uniq_variants: list[tuple] = []
             display_names: dict[str, str] = {}
             for _, _, _, variants in items:
-                for slug, display_name, fmt, lang in variants:
+                for raw_slug, display_name, fmt, lang in variants:
+                    slug = slugify(str(raw_slug))
+                    if not slug:
+                        continue
                     key = (slug, fmt, lang)
                     if key not in seen:
                         seen.add(key)
                         uniq_variants.append(key)
-                    display_names.setdefault(slug, display_name)
+                    if display_name:
+                        display_names.setdefault(slug, str(display_name).strip())
 
             if uniq_variants:
                 conn.executemany(
@@ -721,9 +1033,37 @@ def _write_batch_sync(conn, lock, items):
                 delete_pairs,
             )
 
-            all_rows: list[tuple] = []
+            # Merge colliding keys across rows in the same batch instead of overwriting.
+            merged_rows: dict[tuple, list] = {}
             for _, _, rows, _ in items:
-                all_rows.extend(rows)
+                for row in rows:
+                    mode, dim, date, raw_slug, fmt, lang, entity, state_val = row[:8]
+                    slug = slugify(str(raw_slug))
+                    if not slug:
+                        continue
+                    g, t, sh, ff, hf, se, z = row[8:15]
+                    pk = (mode, dim, date, slug, fmt, lang, entity)
+                    acc = merged_rows.get(pk)
+                    if acc is None:
+                        merged_rows[pk] = [
+                            state_val or "", float(g), int(t), int(sh),
+                            int(ff), int(hf), int(se), int(z),
+                        ]
+                    else:
+                        if not acc[0] and state_val:
+                            acc[0] = state_val
+                        acc[1] += float(g)
+                        acc[2] += int(t)
+                        acc[3] += int(sh)
+                        acc[4] += int(ff)
+                        acc[5] += int(hf)
+                        acc[6] += int(se)
+                        acc[7] += int(z)
+
+            all_rows: list[tuple] = [
+                (*pk, vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7])
+                for pk, vals in merged_rows.items()
+            ]
             total_rows = len(all_rows)
 
             if all_rows:
@@ -837,6 +1177,7 @@ def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
     date_str = date.isoformat()
     buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
     display_names: dict[str, str] = {}
+    raw_names_by_slug: dict[str, set[str]] = defaultdict(set)
 
     for row in _iter_detailed(path):
         if not isinstance(row, dict):
@@ -853,6 +1194,7 @@ def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
             continue
 
         display_names.setdefault(slug, display_name)
+        raw_names_by_slug[slug].add(display_name)
 
         key = (slug, fmt, lang)
         bucket = buckets.get(key)
@@ -956,6 +1298,13 @@ def parse_detailed_sync(path: str, date: dt.date) -> tuple[list, list]:
                     slot, "", *values
                 ))
 
+    for slug, names in raw_names_by_slug.items():
+        if len(names) > 1:
+            log.debug(
+                "[slug merge] %s detailed: merged %d names into '%s' (%s)",
+                date_str, len(names), slug, " | ".join(sorted(names)),
+            )
+
     return rows, variants
 
 
@@ -969,14 +1318,16 @@ def parse_summary_sync(path: str, date: dt.date, mode: str = "daily") -> tuple[l
     The source already contains FF/HF/shows/seats totals, so those are trusted
     instead of being reconstructed from city rows.
 
-    Rows are keyed by movie SLUG. Returns 4-tuple variants
-    (slug, display_name, format, language).
+    Rows are keyed by movie SLUG and bucketed so multiple raw movie names that
+    collide onto the same slug are automatically MERGED (summed) instead of
+    overwriting each other.
+
+    Returns 4-tuple variants (slug, display_name, format, language).
     """
     date_str = date.isoformat()
-    rows: list[tuple] = []
-    variants: list[tuple[str, str, str, str]] = []
-    seen_variants: set[tuple[str, str, str]] = set()
+    buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
     display_names: dict[str, str] = {}
+    raw_names_by_slug: dict[str, set[str]] = defaultdict(set)
 
     for raw_movie, data in _iter_summary(path):
         if not isinstance(data, dict):
@@ -988,14 +1339,20 @@ def parse_summary_sync(path: str, date: dt.date, mode: str = "daily") -> tuple[l
             continue
 
         display_names.setdefault(slug, display_name)
+        raw_names_by_slug[slug].add(display_name)
 
-        vkey = (slug, fmt, lang)
-        if vkey not in seen_variants:
-            seen_variants.add(vkey)
-            variants.append((slug, display_names[slug], fmt, lang))
+        key = (slug, fmt, lang)
+        bucket = buckets.get(key)
+        if bucket is None:
+            bucket = {
+                "daily": metric_zero(),
+                "cities": {},
+                "chains": {},
+            }
+            buckets[key] = bucket
 
-        rows.append((
-            mode, "d", date_str, slug, fmt, lang, "", "",
+        add_metric(
+            bucket["daily"],
             to_float(data.get("gross")),
             to_int(data.get("sold")),
             to_int(data.get("shows")),
@@ -1003,7 +1360,7 @@ def parse_summary_sync(path: str, date: dt.date, mode: str = "daily") -> tuple[l
             to_int(data.get("housefull")),
             to_int(data.get("totalSeats")),
             0,
-        ))
+        )
 
         for item in data.get("details") or []:
             if not isinstance(item, dict):
@@ -1012,9 +1369,15 @@ def parse_summary_sync(path: str, date: dt.date, mode: str = "daily") -> tuple[l
             if not city:
                 continue
             state = str(item.get("state") or "").strip()
-            rows.append((
-                mode, "c", date_str, slug, fmt, lang,
-                _city_entity(city, state), state,
+            entity = _city_entity(city, state)
+            city_rec = bucket["cities"].get(entity)
+            if city_rec is None:
+                city_rec = {"state": state, "metric": metric_zero()}
+                bucket["cities"][entity] = city_rec
+            elif not city_rec["state"] and state:
+                city_rec["state"] = state
+            add_metric(
+                city_rec["metric"],
                 to_float(item.get("gross")),
                 to_int(item.get("sold")),
                 to_int(item.get("shows")),
@@ -1022,7 +1385,7 @@ def parse_summary_sync(path: str, date: dt.date, mode: str = "daily") -> tuple[l
                 to_int(item.get("housefull")),
                 to_int(item.get("totalSeats")),
                 0,
-            ))
+            )
 
         for item in data.get("Chain_details") or []:
             if not isinstance(item, dict):
@@ -1030,8 +1393,12 @@ def parse_summary_sync(path: str, date: dt.date, mode: str = "daily") -> tuple[l
             chain = str(item.get("chain") or "").strip()
             if not chain:
                 continue
-            rows.append((
-                mode, "ch", date_str, slug, fmt, lang, chain, "",
+            chain_rec = bucket["chains"].get(chain)
+            if chain_rec is None:
+                chain_rec = metric_zero()
+                bucket["chains"][chain] = chain_rec
+            add_metric(
+                chain_rec,
                 to_float(item.get("gross")),
                 to_int(item.get("sold")),
                 to_int(item.get("shows")),
@@ -1039,7 +1406,37 @@ def parse_summary_sync(path: str, date: dt.date, mode: str = "daily") -> tuple[l
                 to_int(item.get("housefull")),
                 to_int(item.get("totalSeats")),
                 0,
+            )
+
+    rows: list[tuple] = []
+    variants: list[tuple[str, str, str, str]] = []
+
+    for (slug, fmt, lang), bucket in buckets.items():
+        variants.append((slug, display_names[slug], fmt, lang))
+
+        rows.append((
+            mode, "d", date_str, slug, fmt, lang, "", "",
+            *bucket["daily"],
+        ))
+
+        for city_entity, city_rec in bucket["cities"].items():
+            rows.append((
+                mode, "c", date_str, slug, fmt, lang,
+                city_entity, city_rec["state"], *city_rec["metric"],
             ))
+
+        for chain, values in bucket["chains"].items():
+            rows.append((
+                mode, "ch", date_str, slug, fmt, lang,
+                chain, "", *values,
+            ))
+
+    for slug, names in raw_names_by_slug.items():
+        if len(names) > 1:
+            log.debug(
+                "[slug merge] %s summary: merged %d names into '%s' (%s)",
+                date_str, len(names), slug, " | ".join(sorted(names)),
+            )
 
     return rows, variants
 
@@ -1166,7 +1563,9 @@ async def db_writer_task(
         affected: set[str] = set()
         for _, _, _, variants in batch:
             for slug, _, _, _ in variants:
-                affected.add(slug)
+                canon = slugify(str(slug))
+                if canon:
+                    affected.add(canon)
 
         async with state_lock:
             state.mark_many([(d, m) for d, m, _, _ in batch])
@@ -1226,22 +1625,40 @@ def git_publish_movie_files(paths: list[Path], checkpoint_no: int) -> bool:
             )
             return False
 
-        rel_paths = []
+        existing_paths: list[str] = []
+        removed_paths: list[str] = []
         cwd = Path.cwd().resolve()
         for p in paths:
             try:
-                rel_paths.append(str(p.resolve().relative_to(cwd)))
+                rel = str(p.resolve().relative_to(cwd))
             except ValueError:
-                rel_paths.append(str(p))
+                rel = str(p)
+            if p.exists():
+                existing_paths.append(rel)
+            else:
+                removed_paths.append(rel)
 
-        subprocess.run(
-            ["git", "add", "--", *rel_paths],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=60,
-        )
+        if existing_paths:
+            subprocess.run(
+                ["git", "add", "--", *existing_paths],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+            )
+
+        if removed_paths:
+            subprocess.run(
+                ["git", "rm", "--ignore-unmatch", "--", *removed_paths],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+            )
+
+        rel_paths = existing_paths + removed_paths
 
         diff = subprocess.run(
             ["git", "diff", "--cached", "--quiet"],
@@ -1598,6 +2015,7 @@ def build_movie(conn: sqlite3.Connection, slug: str) -> Path | None:
     are intentionally NOT persisted — all of them are derivable from
     the arrays above.
     """
+    slug = slugify(str(slug))
     if not slug:
         return None
 
@@ -1658,6 +2076,19 @@ def build_movie(conn: sqlite3.Connection, slug: str) -> Path | None:
             int(ff), int(hf), int(seats), int(zero_gross)
         ]
 
+        def _merge_metric(target_map: dict, k: Any, m: list) -> None:
+            prev = target_map.get(k)
+            if prev is None:
+                target_map[k] = m
+            else:
+                prev[0] = round(prev[0] + m[0], 2)
+                prev[1] += m[1]
+                prev[2] += m[2]
+                prev[3] += m[3]
+                prev[4] += m[4]
+                prev[5] += m[5]
+                prev[6] += m[6]
+
         if dim == "c":
             city, state2 = _split_city_entity(entity, state)
             if not city:
@@ -1665,18 +2096,18 @@ def build_movie(conn: sqlite3.Connection, slug: str) -> Path | None:
             ci = cities[city]
             si = states.get(state2, 0) if state2 else 0
             bucket = data["b" if mode == "daily" else "a"]
-            bucket.setdefault(di, {})[(ci, si)] = metric
+            _merge_metric(bucket.setdefault(di, {}), (ci, si), metric)
 
         elif dim == "ch":
             if entity:
                 chi = chains[entity]
                 bucket = data["k" if mode == "daily" else "q"]
-                bucket.setdefault(di, {})[chi] = metric
+                _merge_metric(bucket.setdefault(di, {}), chi, metric)
 
         elif dim == "tm":
             if entity in slot_id:
                 bucket = data["t" if mode == "daily" else "u"]
-                bucket.setdefault(di, {})[slot_id[entity]] = metric
+                _merge_metric(bucket.setdefault(di, {}), slot_id[entity], metric)
 
         # dim == d deliberately ignored: daily totals are derived from cities.
         # dim == th handled in the venue pre-pass below.
@@ -1777,8 +2208,10 @@ def build_movie(conn: sqlite3.Connection, slug: str) -> Path | None:
         payload["th"] = {name: i for name, i in sorted(venues.items(), key=lambda x: x[1])}
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    out = OUTPUT_DIR / f"{slug}.json"
-    tmp = OUTPUT_DIR / f"{slug}.json.tmp.{os.getpid()}.{threading.get_ident()}"
+    out = movie_json_path(OUTPUT_DIR, slug)
+    if out is None:
+        return None
+    tmp = OUTPUT_DIR / f"{out.stem}.json.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         with tmp.open("w", encoding="utf-8", newline="\n", buffering=FILE_WRITE_BUFFER) as f:
             json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
@@ -2026,8 +2459,28 @@ async def amain(args: argparse.Namespace) -> None:
 
     conn = open_database(DB_PATH)
     db_lock = threading.RLock()
+    pending_legacy_files: dict[str, list[Path]] = {}
 
     try:
+        # Automatically migrate any legacy non-slug movie keys (e.g. "Movie Slug")
+        # and merge colliding slugs inside SQLite before fetching or rebuilding.
+        with db_lock:
+            n_migrated, n_merged, migrated_slugs, db_legacy_files = migrate_movie_slugs(
+                conn, state=state, output_dir=OUTPUT_DIR,
+            )
+        if n_migrated or migrated_slugs:
+            log.info(
+                "Slug migration: normalized %d legacy keys, merged %d collisions, "
+                "queued %d movie-slug rebuilds.",
+                n_migrated, n_merged, len(migrated_slugs),
+            )
+        for s_key, paths in db_legacy_files.items():
+            pending_legacy_files.setdefault(s_key, []).extend(paths)
+        for s_key, paths in find_non_slug_json_files(OUTPUT_DIR).items():
+            existing = pending_legacy_files.setdefault(s_key, [])
+            for p in paths:
+                if p not in existing:
+                    existing.append(p)
         if not args.rebuild:
             if mode == "full":
                 # Skip days already in state (except current month).
@@ -2071,7 +2524,9 @@ async def amain(args: argparse.Namespace) -> None:
                             # Successful rebuilds clear the dirty bit, so a movie
                             # changed again later will be rebuilt at a later checkpoint.
                             with db_lock:
-                                dirty_movies = sorted(state.dirty)
+                                dirty_movies = sorted({
+                                    s for raw in state.dirty if (s := slugify(str(raw)))
+                                })
 
                             if not dirty_movies:
                                 log.info(
@@ -2131,6 +2586,10 @@ async def amain(args: argparse.Namespace) -> None:
                                     slug, out, err = fut.result()
                                     if out is not None:
                                         built_paths.append(out)
+                                        removed_legacy = cleanup_legacy_json_files(
+                                            OUTPUT_DIR, slug, pending_legacy_files.pop(slug, None),
+                                        )
+                                        built_paths.extend(removed_legacy)
                                     else:
                                         failed.add(slug)
                                         log.warning(
@@ -2223,11 +2682,12 @@ async def amain(args: argparse.Namespace) -> None:
         # Dirty state makes this crash-safe: DB/state can survive an interrupted
         # run without requiring a refetch just to regenerate movie JSONs.
         with db_lock:
-            all_movies = [
-                r[0] for r in conn.execute(
+            all_movies = sorted({
+                s for (raw,) in conn.execute(
                     "SELECT movie FROM variants GROUP BY movie ORDER BY movie"
                 ).fetchall()
-            ]
+                if (s := slugify(str(raw)))
+            })
 
         if args.rebuild:
             to_build = all_movies
@@ -2236,10 +2696,15 @@ async def amain(args: argparse.Namespace) -> None:
             # State dirty set is authoritative; also include movies affected
             # by this run in case the in-memory fetch phase is newer than a
             # persisted state save.
-            dirty_movies = set(state.dirty) | set(
-                getattr(locals().get("stats", None), "affected_movies", set())
-                if "stats" in locals() else set()
-            )
+            dirty_movies = {
+                s for raw in (
+                    set(state.dirty) | set(
+                        getattr(locals().get("stats", None), "affected_movies", set())
+                        if "stats" in locals() else set()
+                    )
+                )
+                if (s := slugify(str(raw)))
+            }
 
             # ONE-TIME REPOSITORY BOOTSTRAP:
             # A movie can already exist in SQLite/state but still have no
@@ -2249,8 +2714,8 @@ async def amain(args: argparse.Namespace) -> None:
             for slug in all_movies:
                 if not slug:
                     continue
-                out_path = OUTPUT_DIR / f"{slug}.json"
-                if not out_path.exists():
+                out_path = movie_json_path(OUTPUT_DIR, slug)
+                if out_path is not None and not out_path.exists():
                     missing_movies.append(slug)
 
             to_build = sorted(dirty_movies | set(missing_movies))
@@ -2318,6 +2783,14 @@ async def amain(args: argparse.Namespace) -> None:
                     slug, ok, err = fut.result()
                     if ok:
                         built += 1
+                        removed_legacy = cleanup_legacy_json_files(
+                            OUTPUT_DIR, slug, pending_legacy_files.pop(slug, None),
+                        )
+                        if removed_legacy:
+                            log.debug(
+                                "Removed %d legacy JSON file(s) replaced by %s.json",
+                                len(removed_legacy), slug,
+                            )
                     else:
                         failed_builds.add(slug)
                         log.warning("[movie error] %s: %s", slug, err)
